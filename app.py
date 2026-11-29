@@ -16,7 +16,7 @@ from flask import Flask, request, jsonify, Response, render_template_string
 
 app = Flask(__name__)
 
-STATE_FILE = "indexvault_500_v3_1_state.json"
+STATE_FILE = "indexvault_500_v3_2_state.json"
 
 KUCOIN_HOST = "https://api.kucoin.com"
 GATE_HOST = "https://api.gateio.ws"
@@ -43,7 +43,8 @@ JOB_STATUS = {
     "title": "",
     "done": 0,
     "total": 0,
-    "error": ""
+    "error": "",
+    "last_msg": ""
 }
 
 DEFAULT_STATE = {
@@ -52,24 +53,25 @@ DEFAULT_STATE = {
     "auto_rebalance": True,
     "target_coin_count": 500,
     "rebalance_trigger_pct": 25.0,
-    "loser_cutoff_pct": -10.0,      # Coins <= -10% on harvest are blacklisted & replaced
-    "blacklisted_pairs": [],        # Bad performers skipped on future rebuys
+    "loser_cutoff_pct": -10.0,       # Coins <= -10% are cropped, blacklisted & replaced
+    "blacklisted_pairs": [],
     "kucoin_api_key": os.environ.get("KUCOIN_API_KEY", "").strip(),
     "kucoin_api_secret": os.environ.get("KUCOIN_API_SECRET", "").strip(),
     "kucoin_passphrase": os.environ.get("KUCOIN_API_PASSPHRASE", "").strip(),
     "gate_api_key": os.environ.get("GATE_API_KEY", "").strip(),
     "gate_api_secret": os.environ.get("GATE_API_SECRET", "").strip(),
     "api_connected": False,
-    "api_status_msg": "KuCoin Live-Parity Paper Mode — Real Bid/Ask, Spread Guard & True ATH/ATL",
+    "api_status_msg": "KuCoin Live-Parity Paper Mode — Surgical Harvest, Compounding & Spread Guard",
     "live_spot_usdt": 0.0,
     "paper_cash_usdt": 100.0,
     "harvested_usdt_vault": 0.0,
     "total_deposited_usdt": 100.0,
+    "active_principal_usdt": 100.0,  # Tracks working capital outside the Locked Vault
     "compound_pool_usdt": 0.0,
-    "all_time_high": 0.0,           # Persistent true ATH
-    "all_time_low": 0.0,            # Persistent true ATL
+    "all_time_high": 100.0,
+    "all_time_low": 100.0,
     "holdings": {},
-    "equity_history": [],           # Keeps up to 600 points for 1H/4H/1D/1W/ALL scrubbing
+    "equity_history": [],
     "daily_open_equity": 100.0,
     "daily_open_date": "",
     "rebalance_ledger": [],
@@ -77,6 +79,7 @@ DEFAULT_STATE = {
         "total_rebalances": 0,
         "compounded_profit_usdt": 0.0,
         "total_harvests": 0,
+        "total_compounds": 0,
         "total_fees_paid_usdt": 0.0
     },
     "logs": [],
@@ -89,19 +92,6 @@ state_lock = threading.Lock()
 cycle_lock = threading.Lock()
 worker_started = False
 STATE = json.loads(json.dumps(DEFAULT_STATE))
-
-
-def fmt_px(val):
-    v = float(val or 0.0)
-    if v == 0:
-        return "$0.0000"
-    if v < 0.0001:
-        return f"${v:.8f}"
-    if v < 0.01:
-        return f"${v:.6f}"
-    if v < 1.0:
-        return f"${v:.4f}"
-    return f"${v:.2f}"
 
 
 def floor_to_step(qty, step_str):
@@ -129,28 +119,25 @@ def add_log(msg):
 
 def load_state():
     global STATE
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                saved = json.load(f)
-                STATE.update(saved)
-        except Exception as e:
-            add_log(f"State load notice: {e}")
-    elif os.path.exists("indexvault_500_v3_state.json"):
-        try:
-            with open("indexvault_500_v3_state.json", "r") as f:
-                STATE.update(json.load(f))
-        except Exception:
-            pass
+    for fn in [STATE_FILE, "indexvault_500_v3_1_state.json", "indexvault_500_v3_state.json"]:
+        if os.path.exists(fn):
+            try:
+                with open(fn, "r") as f:
+                    STATE.update(json.load(f))
+                break
+            except Exception as e:
+                add_log(f"State load notice: {e}")
 
     STATE.setdefault("exchange", "KUCOIN")
     STATE.setdefault("harvested_usdt_vault", 0.0)
     STATE.setdefault("blacklisted_pairs", [])
     STATE.setdefault("loser_cutoff_pct", -10.0)
-    STATE.setdefault("all_time_high", 0.0)
-    STATE.setdefault("all_time_low", 0.0)
+    STATE.setdefault("active_principal_usdt", float(STATE.get("total_deposited_usdt", 100.0)))
+    STATE.setdefault("all_time_high", 100.0)
+    STATE.setdefault("all_time_low", 100.0)
     STATE.setdefault("stats", {}).setdefault("total_fees_paid_usdt", 0.0)
     STATE["stats"].setdefault("total_harvests", 0)
+    STATE["stats"].setdefault("total_compounds", 0)
 
     for env_k, st_k in [
         ("KUCOIN_API_KEY", "kucoin_api_key"),
@@ -326,7 +313,7 @@ def fetch_exchange_tickers(exch):
     return out
 
 
-def fetch_top_candidates(exch, limit=620, exclude_pairs=None):
+def fetch_top_candidates(exch, limit=650, exclude_pairs=None):
     meta = refresh_exchange_meta(exch)
     tk_map = fetch_exchange_tickers(exch)
     excluded = set(exclude_pairs or [])
@@ -341,9 +328,8 @@ def fetch_top_candidates(exch, limit=620, exclude_pairs=None):
         bid_px = tk["bid"]
         if ask_px <= 0 or bid_px <= 0:
             continue
-        # 3% Spread Trap Guard: blocks illiquid coins with huge bid/ask gaps
-        spread_pct = ((ask_px - bid_px) / ask_px) * 100.0
-        if spread_pct > 3.0:
+        # 3% Spread Trap Guard
+        if ((ask_px - bid_px) / ask_px) * 100.0 > 3.0:
             continue
 
         real_min = max(m["min_funds"], m["base_min_size"] * ask_px * 1.03)
@@ -426,7 +412,7 @@ def place_live_market_sell(exch, pair, coin_qty, step_str):
 
 
 # =============================================================================
-# LIVE-PARITY ALLOCATION, DEPLOY & SMART HARVEST-REBUY
+# LIVE-PARITY ALLOCATION, DEPLOY, SURGICAL HARVEST & SURGICAL COMPOUNDING
 # =============================================================================
 def plan_realistic_allocation(candidates, budget_usdt, target_count):
     pool = candidates[:target_count]
@@ -460,7 +446,11 @@ def plan_realistic_allocation(candidates, budget_usdt, target_count):
     return allocs
 
 
-def deploy_index_basket(deposit_usdt, target_count=500, replace_existing=False, only_new_coins=False):
+def execute_buys_from_budget(budget_usdt, target_count, only_new_coins=True, deduct_from_cash=True):
+    """
+    Shared Live-Parity buy helper used by Deploy, Leftover Cash, Loser Replacement, and Compounding.
+    Returns (bought_count, total_spent, total_fees, leftover_usdt).
+    """
     with state_lock:
         exch = STATE.get("exchange", "KUCOIN")
         mode = STATE.get("mode", "PAPER")
@@ -468,22 +458,19 @@ def deploy_index_basket(deposit_usdt, target_count=500, replace_existing=False, 
         if only_new_coins:
             blacklisted.update(STATE.get("holdings", {}).keys())
 
-    candidates = fetch_top_candidates(exch, limit=max(620, target_count + 80), exclude_pairs=blacklisted)
+    candidates = fetch_top_candidates(exch, limit=max(650, target_count + 100), exclude_pairs=blacklisted)
+    if not candidates and only_new_coins:
+        # Fallback: if user already holds all eligible coins, allow topping up existing non-blacklisted coins
+        with state_lock:
+            bl_only = set(STATE.get("blacklisted_pairs", []))
+        candidates = fetch_top_candidates(exch, limit=max(650, target_count + 60), exclude_pairs=bl_only)
+
     if not candidates:
-        raise ValueError(f"Could not fetch {exch} live market list.")
+        return 0, 0.0, 0.0, round(budget_usdt, 4)
 
-    if mode == "LIVE":
-        if not has_active_keys(exch):
-            raise ValueError(f"Connect your {exch} Spot API keys first for Live Mode.")
-        avail_usdt = fetch_live_usdt_balance(exch)
-        budget = min(deposit_usdt, avail_usdt)
-    else:
-        budget = deposit_usdt
-
-    plan = plan_realistic_allocation(candidates, budget, target_count)
+    plan = plan_realistic_allocation(candidates, budget_usdt, target_count)
     if not plan:
-        min_ex = "10.10" if exch == "GATEIO" else "0.20"
-        raise ValueError(f"Amount ${budget:.2f} is below {exch}'s real minimum order size (${min_ex} USDT).")
+        return 0, 0.0, 0.0, round(budget_usdt, 4)
 
     JOB_STATUS["total"] = len(plan)
     JOB_STATUS["done"] = 0
@@ -491,10 +478,6 @@ def deploy_index_basket(deposit_usdt, target_count=500, replace_existing=False, 
     bought_count = 0
     total_spent = 0.0
     total_fees = 0.0
-
-    if replace_existing:
-        with state_lock:
-            STATE["holdings"] = {}
 
     for idx, (c, alloc_usdt) in enumerate(plan, start=1):
         pair = c["pair"]
@@ -531,6 +514,7 @@ def deploy_index_basket(deposit_usdt, target_count=500, replace_existing=False, 
                 existing["cost_usdt"] = round(new_cost, 6)
                 existing["avg_price"] = new_cost / max(1e-12, new_qty)
                 existing["last_price"] = bid_px
+                existing["ask_price"] = ask_px
                 existing["value_usdt"] = round(new_qty * bid_px, 6)
                 existing["change_24h"] = c["change_24h"]
                 existing["rank"] = c["rank"]
@@ -544,6 +528,7 @@ def deploy_index_basket(deposit_usdt, target_count=500, replace_existing=False, 
                     "avg_price": fill_px,
                     "cost_usdt": round(actual_spent, 6),
                     "last_price": bid_px,
+                    "ask_price": ask_px,
                     "value_usdt": round(val_now, 6),
                     "pnl_usdt": round(val_now - actual_spent, 6),
                     "pnl_pct": round(((val_now - actual_spent) / max(1e-9, actual_spent)) * 100.0, 2),
@@ -560,44 +545,218 @@ def deploy_index_basket(deposit_usdt, target_count=500, replace_existing=False, 
         total_fees += fee_usdt
         JOB_STATUS["done"] = idx
 
+    leftover = round(max(0.0, budget_usdt - total_spent), 4)
     with state_lock:
         if mode == "PAPER":
-            if replace_existing:
-                # Any unspent rounding change from rebuy returns cleanly to paper_cash_usdt
-                leftover = max(0.0, round(budget - total_spent, 4))
-                STATE["paper_cash_usdt"] = round(STATE.get("paper_cash_usdt", 0.0) + leftover, 4)
-            else:
+            if deduct_from_cash:
                 STATE["paper_cash_usdt"] = round(max(0.0, STATE.get("paper_cash_usdt", 0.0) - total_spent), 4)
-        elif mode == "LIVE":
-            STATE["live_spot_usdt"] = round(max(0.0, STATE.get("live_spot_usdt", 0.0) - total_spent), 4)
+            else:
+                STATE["paper_cash_usdt"] = round(STATE.get("paper_cash_usdt", 0.0) + leftover, 4)
         STATE["stats"]["total_fees_paid_usdt"] = round(STATE["stats"].get("total_fees_paid_usdt", 0.0) + total_fees, 4)
-        avg_per = total_spent / max(1, bought_count)
-        add_log(
-            f"🚀 [{mode} • {exch}] Bought {bought_count} coins (${total_spent:.2f} | ~${avg_per:.2f}/coin | Fees: ${total_fees:.4f})"
-        )
         save_state()
 
-    return bought_count, round(total_spent, 2)
+    return bought_count, round(total_spent, 4), round(total_fees, 4), leftover
+
+
+def surgical_crop_losers(exch, mode, cutoff_pct):
+    """
+    Step 1 of Surgical Harvest & Surgical Compounding:
+    Sells ONLY heavy losers (pnl_pct <= cutoff_pct), blacklists them,
+    and returns (cropped_count, net_proceeds_usdt, fees_usdt, cropped_names).
+    """
+    with state_lock:
+        losers = [
+            dict(h) for h in STATE.get("holdings", {}).values()
+            if float(h.get("pnl_pct", 0.0)) <= cutoff_pct
+        ]
+    if not losers:
+        return 0, 0.0, 0.0, []
+
+    JOB_STATUS["title"] = f"Cropping {len(losers)} Heavy Loser(s) (≤{cutoff_pct}%)"
+    JOB_STATUS["total"] = len(losers)
+    JOB_STATUS["done"] = 0
+
+    cropped = 0
+    proceeds = 0.0
+    fees = 0.0
+    cropped_names = []
+
+    for idx, h in enumerate(losers, start=1):
+        pair = h["pair"]
+        qty = float(h["qty"])
+        bid_px = float(h["last_price"])
+        step_str = h.get("step_str", "0.0001")
+        fee_pct = float(h.get("fee_pct", 0.10))
+
+        sell_qty, _ = floor_to_step(qty, step_str)
+        if sell_qty <= 0:
+            with state_lock:
+                STATE["holdings"].pop(pair, None)
+            continue
+
+        if mode == "LIVE":
+            ok, _ = place_live_market_sell(exch, pair, sell_qty, step_str)
+            if not ok:
+                time.sleep(0.08)
+                continue
+            time.sleep(0.08)
+
+        gross = sell_qty * bid_px
+        fee = round(gross * (fee_pct / 100.0), 6)
+        net = round(max(0.0, gross - fee), 6)
+
+        with state_lock:
+            STATE["holdings"].pop(pair, None)
+            bl = set(STATE.get("blacklisted_pairs", []))
+            bl.add(pair)
+            STATE["blacklisted_pairs"] = sorted(list(bl))
+            STATE["stats"]["total_fees_paid_usdt"] = round(STATE["stats"].get("total_fees_paid_usdt", 0.0) + fee, 4)
+
+        cropped += 1
+        proceeds += net
+        fees += fee
+        cropped_names.append(h["base"])
+        JOB_STATUS["done"] = idx
+
+    return cropped, round(proceeds, 4), round(fees, 4), cropped_names
+
+
+def surgical_trim_winners(exch, mode, target_usdt):
+    """
+    Step 2 of Surgical Harvest & Surgical Compounding:
+    Shaves ONLY the requested USDT slice from your Top Gainers (highest pnl_pct first),
+    leaving healthy coins active in your basket.
+    Returns (raised_net_usdt, fees_usdt, trimmed_count).
+    """
+    with state_lock:
+        # Sort by pnl_pct descending so top winners fund the harvest/compound first
+        ranked = sorted(
+            [dict(h) for h in STATE.get("holdings", {}).values()],
+            key=lambda x: float(x.get("pnl_pct", 0.0)),
+            reverse=True
+        )
+
+    if not ranked or target_usdt <= 0.05:
+        return 0.0, 0.0, 0
+
+    JOB_STATUS["title"] = f"Surgically Trimming Top Winners for ${target_usdt:.2f}"
+    JOB_STATUS["total"] = max(1, min(len(ranked), 40))
+    JOB_STATUS["done"] = 0
+
+    raised = 0.0
+    fees = 0.0
+    trimmed_cnt = 0
+
+    # Pass 1: Shave up to 35% off each top winner (keeps the coin alive in your basket!)
+    # Pass 2: If user asked for a large % (e.g. 50%), allow deeper trims up to 85%
+    for max_slice_ratio in (0.35, 0.85):
+        if raised >= target_usdt - 0.02:
+            break
+        for h in ranked:
+            if raised >= target_usdt - 0.02:
+                break
+            pair = h["pair"]
+            with state_lock:
+                live_h = STATE["holdings"].get(pair)
+                if not live_h:
+                    continue
+                cur_qty = float(live_h["qty"])
+                bid_px = float(live_h["last_price"])
+                cur_val = cur_qty * bid_px
+                min_u = float(live_h.get("real_min_usdt", 0.12))
+                step_str = live_h.get("step_str", "0.0001")
+                fee_pct = float(live_h.get("fee_pct", 0.10))
+
+            needed = target_usdt - raised
+            # Leave at least min_u in the coin if possible so coin count stays intact
+            max_trim_val = min(cur_val * max_slice_ratio, max(0.0, cur_val - min_u))
+            if max_trim_val < min_u:
+                if max_slice_ratio > 0.50 and cur_val >= min_u:
+                    max_trim_val = cur_val
+                else:
+                    continue
+
+            desired_trim = max(min_u, min(needed * 1.01, max_trim_val))
+            sell_qty, _ = floor_to_step(desired_trim / max(1e-12, bid_px), step_str)
+            if sell_qty <= 0 or sell_qty > cur_qty:
+                continue
+            if (sell_qty * bid_px) < min_u * 0.95:
+                continue
+
+            if mode == "LIVE":
+                ok, _ = place_live_market_sell(exch, pair, sell_qty, step_str)
+                if not ok:
+                    time.sleep(0.08)
+                    continue
+                time.sleep(0.08)
+
+            gross = sell_qty * bid_px
+            fee = round(gross * (fee_pct / 100.0), 6)
+            net = round(max(0.0, gross - fee), 6)
+
+            with state_lock:
+                live_h = STATE["holdings"].get(pair)
+                if live_h:
+                    rem_qty = max(0.0, float(live_h["qty"]) - sell_qty)
+                    if rem_qty * bid_px < 0.02:
+                        STATE["holdings"].pop(pair, None)
+                    else:
+                        ratio_left = rem_qty / max(1e-12, float(live_h["qty"]))
+                        live_h["qty"] = rem_qty
+                        live_h["cost_usdt"] = round(float(live_h["cost_usdt"]) * ratio_left, 6)
+                        live_h["value_usdt"] = round(rem_qty * bid_px, 6)
+                        live_h["rebalances"] = int(live_h.get("rebalances", 0)) + 1
+                STATE["stats"]["total_fees_paid_usdt"] = round(STATE["stats"].get("total_fees_paid_usdt", 0.0) + fee, 4)
+
+            raised += net
+            fees += fee
+            trimmed_cnt += 1
+            JOB_STATUS["done"] = min(JOB_STATUS["total"], trimmed_cnt)
+
+    return round(raised, 4), round(fees, 4), trimmed_cnt
 
 
 def bg_deploy_task(amt, cnt, only_new=False):
     try:
         exch = STATE.get("exchange", "KUCOIN")
+        mode = STATE.get("mode", "PAPER")
         lbl = f"{exch}: Deploying Leftover ${amt:.2f} into New Coins" if only_new else f"{exch}: Deploying ${amt:.2f} (Target {cnt} Coins)"
-        JOB_STATUS.update({"running": True, "title": lbl, "done": 0, "total": cnt, "error": ""})
-        deploy_index_basket(amt, cnt, replace_existing=False, only_new_coins=only_new)
+        JOB_STATUS.update({"running": True, "title": lbl, "done": 0, "total": cnt, "error": "", "last_msg": ""})
+
+        if mode == "LIVE":
+            if not has_active_keys(exch):
+                raise ValueError(f"Connect your {exch} Spot API keys first for Live Mode.")
+            avail = fetch_live_usdt_balance(exch)
+            amt = min(amt, avail)
+
+        bought, spent, fees, leftover = execute_buys_from_budget(amt, cnt, only_new_coins=only_new, deduct_from_cash=True)
+        if bought == 0:
+            min_ex = "10.10" if exch == "GATEIO" else "0.20"
+            raise ValueError(f"Amount ${amt:.2f} could not buy any new coins on {exch} (min ~${min_ex}/coin).")
+
+        with state_lock:
+            avg_per = spent / max(1, bought)
+            msg = f"🚀 [{mode} • {exch}] Bought {bought} coins (${spent:.2f} | ~${avg_per:.2f}/coin | Fees: ${fees:.4f})"
+            add_log(msg)
+            JOB_STATUS["last_msg"] = msg
+            save_state()
         run_index_cycle(force_manual=True)
     except Exception as e:
         JOB_STATUS["error"] = str(e)
         with state_lock:
-            add_log(f"⚠️ Deploy error: {str(e)[:90]}")
+            add_log(f"⚠️ Deploy error: {str(e)[:95]}")
     finally:
         JOB_STATUS["running"] = False
 
 
 def bg_harvest_task(sell_pct, profit_only):
+    """
+    SURGICAL HARVEST TO USDT VAULT:
+    1. Crops heavy losers (<= -10%), blacklists them, and replaces them 1-for-1 with fresh coins.
+    2. Trims ONLY Top Winners to lock the requested USDT into your Locked Vault.
+    """
     try:
-        JOB_STATUS.update({"running": True, "title": "Analyzing Basket & Harvesting to USDT", "done": 0, "total": 100, "error": ""})
+        JOB_STATUS.update({"running": True, "title": "Running Surgical Harvest...", "done": 0, "total": 100, "error": "", "last_msg": ""})
         with state_lock:
             exch = STATE.get("exchange", "KUCOIN")
             mode = STATE.get("mode", "PAPER")
@@ -607,79 +766,162 @@ def bg_harvest_task(sell_pct, profit_only):
             basket_val = sum(float(h.get("value_usdt", 0.0)) for h in holdings.values())
             cash_val = float(STATE.get("live_spot_usdt", 0.0)) if mode == "LIVE" else float(STATE.get("paper_cash_usdt", 0.0))
             pool_val = float(STATE.get("compound_pool_usdt", 0.0))
-            vault_val = float(STATE.get("harvested_usdt_vault", 0.0))
-            total_equity = basket_val + cash_val + pool_val + vault_val
-            deposited = float(STATE.get("total_deposited_usdt", 100.0))
-            target_cnt = int(STATE.get("target_coin_count", 500))
+            active_equity = basket_val + cash_val + pool_val
+            active_principal = float(STATE.get("active_principal_usdt", STATE.get("total_deposited_usdt", 100.0)))
             cutoff = float(STATE.get("loser_cutoff_pct", -10.0))
-            to_sell = list(holdings.values())
 
-        if basket_val <= 1.0:
-            raise ValueError("Basket value is too small to harvest.")
+        if mode == "LIVE" and not has_active_keys(exch):
+            raise ValueError(f"Connect {exch} Spot API keys first for Live Harvest.")
 
-        # FIX: Profit-Only uses Total Net Worth (Basket + Cash + Vault) vs Deposited!
         if profit_only:
-            profit_avail = round(total_equity - deposited, 4)
-            if profit_avail <= 0.10:
-                raise ValueError(f"Net Worth (${total_equity:.2f}) has no net profit above your ${deposited:.2f} deposit yet.")
-            harvest_gross = min(profit_avail, basket_val * 0.90)
-            actual_pct = round((harvest_gross / basket_val) * 100.0, 2)
+            avail_profit = round(active_equity - active_principal, 4)
+            if avail_profit < 0.15:
+                raise ValueError(f"Active Portfolio (${active_equity:.2f}) has no new profit above ${active_principal:.2f} yet.")
+            target_harvest = min(avail_profit, basket_val * 0.85)
+            lbl_pct = f"PROFIT"
         else:
-            actual_pct = max(1.0, min(95.0, float(sell_pct or 10.0)))
-            harvest_gross = round(basket_val * (actual_pct / 100.0), 4)
+            actual_pct = max(1.0, min(90.0, float(sell_pct or 10.0)))
+            target_harvest = round(basket_val * (actual_pct / 100.0), 4)
+            lbl_pct = f"{actual_pct:.0f}%"
 
-        reinvest_usdt = round(basket_val - harvest_gross, 4)
-        min_needed = 10.10 if exch == "GATEIO" else 1.00
-        if reinvest_usdt < min_needed:
-            raise ValueError(f"Remaining reinvest balance would be under ${min_needed:.2f}. Lower your sell percentage.")
+        # Step 1: Crop heavy losers & replace them 1-for-1 with fresh coins
+        cropped_cnt, loser_cash, loser_fees, cropped_names = surgical_crop_losers(exch, mode, cutoff)
+        replaced_cnt = 0
+        rep_fees = 0.0
+        if cropped_cnt > 0 and loser_cash >= (10.10 if exch == "GATEIO" else 0.15):
+            JOB_STATUS["title"] = f"Replacing {cropped_cnt} Cropped Loser(s) with Fresh Coins"
+            replaced_cnt, _, rep_fees, _ = execute_buys_from_budget(
+                loser_cash, target_count=max(cropped_cnt, 5), only_new_coins=True, deduct_from_cash=False
+            )
 
-        # SMART LOSER FILTER: Blacklist really bad performers (<= -10%) before rebuying!
-        bad_coins = [h["pair"] for h in to_sell if float(h.get("pnl_pct", 0.0)) <= cutoff]
-        if bad_coins:
-            with state_lock:
-                bl = set(STATE.get("blacklisted_pairs", []))
-                bl.update(bad_coins)
-                STATE["blacklisted_pairs"] = sorted(list(bl))
-                add_log(f"🚫 [SMART FILTER] Blacklisted {len(bad_coins)} heavy loser(s) (≤{cutoff}%): {', '.join(bad_coins[:6])}")
+        # Step 2: Surgically trim Top Winners for the Vault USDT
+        raised_usdt, trim_fees, trimmed_cnt = surgical_trim_winners(exch, mode, target_harvest)
+        if raised_usdt <= 0.05 and cropped_cnt == 0:
+            raise ValueError(f"No coins had enough slice above {exch}'s minimum order size to trim ${target_harvest:.2f}.")
 
-        exit_fees = 0.0
-        JOB_STATUS["title"] = f"Selling {len(to_sell)} Coins on {exch}"
-        JOB_STATUS["total"] = len(to_sell)
-        for idx, h in enumerate(to_sell, start=1):
-            c_fee = float(h.get("value_usdt", 0.0)) * (float(h.get("fee_pct", 0.10)) / 100.0)
-            exit_fees += c_fee
-            if mode == "LIVE":
-                place_live_market_sell(exch, h["pair"], float(h["qty"]), h.get("step_str", "0.0001"))
-                time.sleep(0.08)
-            JOB_STATUS["done"] = idx
-
-        harvest_net = round(max(0.0, harvest_gross - (exit_fees * (actual_pct / 100.0))), 4)
-        reinvest_after_fee = round(max(0.0, reinvest_usdt - (exit_fees * (1.0 - actual_pct / 100.0))), 4)
-
-        JOB_STATUS["title"] = f"Rebuying Fresh Coins on {exch} (Skipping {len(bad_coins)} Losers)"
-        bought_cnt, spent = deploy_index_basket(reinvest_after_fee, target_count=target_cnt, replace_existing=True)
-
+        total_op_fees = round(loser_fees + rep_fees + trim_fees, 4)
         with state_lock:
-            STATE["harvested_usdt_vault"] = round(STATE.get("harvested_usdt_vault", 0.0) + harvest_net, 4)
+            STATE["harvested_usdt_vault"] = round(STATE.get("harvested_usdt_vault", 0.0) + raised_usdt, 4)
+            # If user harvested principal (not just profit), lower active_principal accordingly
+            if not profit_only:
+                new_active = max(0.0, active_equity - raised_usdt)
+                STATE["active_principal_usdt"] = round(min(active_principal, new_active), 4)
             STATE["stats"]["total_harvests"] = int(STATE["stats"].get("total_harvests", 0)) + 1
-            STATE["stats"]["total_fees_paid_usdt"] = round(STATE["stats"].get("total_fees_paid_usdt", 0.0) + exit_fees, 4)
-            cut_note = f" (Cut {len(bad_coins)} Losers)" if bad_coins else ""
+            cut_str = f" • Swapped {cropped_cnt} losers → {replaced_cnt} new" if cropped_cnt else ""
             STATE["rebalance_ledger"].insert(0, {
                 "time": datetime.utcnow().strftime("%H:%M:%S"),
-                "winner": f"HARVEST ({actual_pct:.1f}%)",
-                "trimmed": f"+${harvest_net:.2f} USDT",
-                "action": f"Locked in Vault & Re-Bought {bought_cnt} Coins{cut_note}"
+                "winner": f"HARVEST ({lbl_pct})",
+                "trimmed": f"+${raised_usdt:.2f} USDT",
+                "action": f"Trimmed {trimmed_cnt} winners{cut_str}"
             })
             STATE["rebalance_ledger"] = STATE["rebalance_ledger"][:40]
-            add_log(
-                f"💰🔒 [HARVEST & REBUY] Locked +${harvest_net:.2f} in Vault → Re-bought {bought_cnt} fresh coins{cut_note}!"
+            msg = (
+                f"💰🔒 [SURGICAL HARVEST] Locked +${raised_usdt:.2f} USDT from {trimmed_cnt} winners "
+                f"(Fees: ${total_op_fees:.4f}){cut_str}"
             )
+            add_log(msg)
+            JOB_STATUS["last_msg"] = msg
             save_state()
+
         run_index_cycle(force_manual=True)
     except Exception as e:
         JOB_STATUS["error"] = str(e)
         with state_lock:
-            add_log(f"⚠️ Harvest error: {str(e)[:90]}")
+            add_log(f"⚠️ Harvest error: {str(e)[:95]}")
+    finally:
+        JOB_STATUS["running"] = False
+
+
+def bg_compound_task(comp_pct, profit_only, include_cash):
+    """
+    SURGICAL COMPOUNDING ENGINE:
+    1. Crops heavy losers (<= -10%) and blacklists them.
+    2. Trims Top Winners to skim profit (same surgical process as Harvest).
+    3. Instead of locking to Vault, deploys ALL skimmed profit + loser proceeds (+ optional leftover cash)
+       into BRAND-NEW COINS you don't own yet to expand your index basket!
+    """
+    try:
+        JOB_STATUS.update({"running": True, "title": "Running Surgical Compounding...", "done": 0, "total": 100, "error": "", "last_msg": ""})
+        with state_lock:
+            exch = STATE.get("exchange", "KUCOIN")
+            mode = STATE.get("mode", "PAPER")
+            holdings = STATE.get("holdings", {})
+            if not holdings:
+                raise ValueError("No active coins in your Index Basket to compound.")
+            basket_val = sum(float(h.get("value_usdt", 0.0)) for h in holdings.values())
+            cash_val = float(STATE.get("live_spot_usdt", 0.0)) if mode == "LIVE" else float(STATE.get("paper_cash_usdt", 0.0))
+            pool_val = float(STATE.get("compound_pool_usdt", 0.0))
+            active_equity = basket_val + cash_val + pool_val
+            active_principal = float(STATE.get("active_principal_usdt", STATE.get("total_deposited_usdt", 100.0)))
+            cutoff = float(STATE.get("loser_cutoff_pct", -10.0))
+            target_cnt = int(STATE.get("target_coin_count", 500))
+
+        if mode == "LIVE" and not has_active_keys(exch):
+            raise ValueError(f"Connect {exch} Spot API keys first for Live Compounding.")
+
+        if profit_only:
+            avail_profit = round(active_equity - active_principal, 4)
+            if avail_profit < 0.15 and not (include_cash and cash_val >= 0.50):
+                raise ValueError(f"Active Portfolio (${active_equity:.2f}) has no new profit above ${active_principal:.2f} to compound yet.")
+            target_skim = max(0.0, min(avail_profit, basket_val * 0.85))
+            lbl_mode = "PROFIT"
+        else:
+            actual_pct = max(1.0, min(90.0, float(comp_pct or 10.0)))
+            target_skim = round(basket_val * (actual_pct / 100.0), 4)
+            lbl_mode = f"{actual_pct:.0f}%"
+
+        # Step 1: Crop heavy losers (<= -10%) & blacklist them
+        cropped_cnt, loser_cash, loser_fees, _ = surgical_crop_losers(exch, mode, cutoff)
+
+        # Step 2: Surgically trim Top Winners to skim profit
+        skimmed_usdt, trim_fees, trimmed_cnt = surgical_trim_winners(exch, mode, target_skim)
+
+        # Step 3: Combine skimmed profit + loser proceeds + compound pool (+ optional leftover cash)
+        cash_used = cash_val if (include_cash and cash_val >= 0.25) else 0.0
+        total_compound_budget = round(loser_cash + skimmed_usdt + pool_val + cash_used, 4)
+
+        min_req = 10.10 if exch == "GATEIO" else 0.15
+        if total_compound_budget < min_req:
+            raise ValueError(f"Compounding pool (${total_compound_budget:.2f}) is below {exch}'s ${min_req:.2f} minimum.")
+
+        with state_lock:
+            if pool_val > 0:
+                STATE["compound_pool_usdt"] = 0.0
+            if cash_used > 0 and mode == "PAPER":
+                STATE["paper_cash_usdt"] = round(max(0.0, STATE.get("paper_cash_usdt", 0.0) - cash_used), 4)
+            save_state()
+
+        # Step 4: Buy BRAND-NEW coins to expand the basket!
+        JOB_STATUS["title"] = f"Compounding ${total_compound_budget:.2f} into New Coins..."
+        new_bought, new_spent, buy_fees, leftover = execute_buys_from_budget(
+            total_compound_budget, target_count=target_cnt, only_new_coins=True, deduct_from_cash=False
+        )
+
+        total_op_fees = round(loser_fees + trim_fees + buy_fees, 4)
+        with state_lock:
+            STATE["stats"]["total_compounds"] = int(STATE["stats"].get("total_compounds", 0)) + 1
+            STATE["stats"]["compounded_profit_usdt"] = round(STATE["stats"].get("compounded_profit_usdt", 0.0) + new_spent, 4)
+            cut_str = f" • Cut {cropped_cnt} losers" if cropped_cnt else ""
+            STATE["rebalance_ledger"].insert(0, {
+                "time": datetime.utcnow().strftime("%H:%M:%S"),
+                "winner": f"COMPOUND ({lbl_mode})",
+                "trimmed": f"${new_spent:.2f}",
+                "action": f"Bought +{new_bought} New Coins{cut_str}"
+            })
+            STATE["rebalance_ledger"] = STATE["rebalance_ledger"][:40]
+            msg = (
+                f"🚀♻️ [SURGICAL COMPOUND] Skimmed ${skimmed_usdt:.2f} from {trimmed_cnt} winners{cut_str} → "
+                f"Expanded basket with +{new_bought} NEW coins (${new_spent:.2f} | Fees: ${total_op_fees:.4f})!"
+            )
+            add_log(msg)
+            JOB_STATUS["last_msg"] = msg
+            save_state()
+
+        run_index_cycle(force_manual=True)
+    except Exception as e:
+        JOB_STATUS["error"] = str(e)
+        with state_lock:
+            add_log(f"⚠️ Compound error: {str(e)[:95]}")
     finally:
         JOB_STATUS["running"] = False
 
@@ -767,7 +1009,10 @@ def run_index_cycle(force_manual=False):
                     sell_fee = round(actual_trim_gross * (float(w.get("fee_pct", 0.10)) / 100.0), 6)
                     net_trimmed = round(actual_trim_gross - sell_fee, 6)
 
-                    w["qty"] = max(0.0, float(w["qty"]) - trim_qty)
+                    rem_qty = max(0.0, float(w["qty"]) - trim_qty)
+                    ratio_left = rem_qty / max(1e-12, float(w["qty"]))
+                    w["qty"] = rem_qty
+                    w["cost_usdt"] = round(float(w["cost_usdt"]) * ratio_left, 6)
                     w["value_usdt"] = round(w["qty"] * float(w["last_price"]), 6)
                     w["rebalances"] = int(w.get("rebalances", 0)) + 1
                     STATE["stats"]["total_fees_paid_usdt"] = round(STATE["stats"].get("total_fees_paid_usdt", 0.0) + sell_fee, 4)
@@ -802,7 +1047,7 @@ def run_index_cycle(force_manual=False):
                         "action": reinvest_note
                     })
                     STATE["rebalance_ledger"] = STATE["rebalance_ledger"][:40]
-                    add_log(f"♻️ [COMPOUND] Trimmed +${net_trimmed:.2f} from {w['pair']} (+{w['pnl_pct']}%) → {reinvest_note}")
+                    add_log(f"♻️ [AUTO-TRIM] Trimmed +${net_trimmed:.2f} from {w['pair']} (+{w['pnl_pct']}%) → {reinvest_note}")
 
             # TRUE ALL-TIME HIGH / LOW & EQUITY HISTORY
             cash_val = float(STATE.get("live_spot_usdt", 0.0)) if mode == "LIVE" else float(STATE.get("paper_cash_usdt", 0.0))
@@ -813,10 +1058,11 @@ def run_index_cycle(force_manual=False):
             total_pnl = round(total_equity - deposited, 4)
             total_pnl_pct = round((total_pnl / deposited) * 100.0, 2)
 
-            if STATE.get("all_time_high", 0.0) <= 0.0 or total_equity > float(STATE["all_time_high"]):
-                STATE["all_time_high"] = total_equity
-            if STATE.get("all_time_low", 0.0) <= 0.0 or total_equity < float(STATE["all_time_low"]):
-                STATE["all_time_low"] = total_equity
+            if total_equity > 0:
+                if STATE.get("all_time_high", 0.0) <= 0.0 or total_equity > float(STATE["all_time_high"]):
+                    STATE["all_time_high"] = total_equity
+                if STATE.get("all_time_low", 0.0) <= 0.0 or total_equity < float(STATE["all_time_low"]):
+                    STATE["all_time_low"] = total_equity
 
             today_str = datetime.utcnow().strftime("%Y-%m-%d")
             if STATE.get("daily_open_date") != today_str:
@@ -848,7 +1094,7 @@ def run_index_cycle(force_manual=False):
 
 def background_worker():
     load_state()
-    add_log("🏛️ IndexVault 500 v3.1 Online — Trust Wallet Chart, True ATH/ATL & Smart Loser Filter Active.")
+    add_log("🏛️ IndexVault 500 v3.2 Online — Surgical Harvest + Surgical Compounding Ready.")
     while True:
         run_index_cycle(force_manual=False)
         time.sleep(5.0)
@@ -913,6 +1159,13 @@ def api_state():
         return jsonify(safe)
 
 
+@app.route("/api/clear_job_notice", methods=["POST"])
+def api_clear_job_notice():
+    JOB_STATUS["error"] = ""
+    JOB_STATUS["last_msg"] = ""
+    return jsonify({"ok": True})
+
+
 @app.route("/api/preview_capacity", methods=["POST"])
 def api_preview_capacity():
     d = request.json or {}
@@ -921,7 +1174,7 @@ def api_preview_capacity():
     exch = STATE.get("exchange", "KUCOIN")
     bl = STATE.get("blacklisted_pairs", [])
     try:
-        cands = fetch_top_candidates(exch, limit=max(620, cnt + 40), exclude_pairs=bl)
+        cands = fetch_top_candidates(exch, limit=max(650, cnt + 40), exclude_pairs=bl)
         plan = plan_realistic_allocation(cands, amt, cnt)
         est_fees = sum(a * (c["fee_pct"] / 100.0) for c, a in plan)
         avg_cost = (sum(a for _, a in plan) / len(plan)) if plan else 0.0
@@ -976,13 +1229,14 @@ def api_switch_exchange():
             STATE["paper_cash_usdt"] = 100.0
             STATE["harvested_usdt_vault"] = 0.0
             STATE["total_deposited_usdt"] = 100.0
+            STATE["active_principal_usdt"] = 100.0
             STATE["compound_pool_usdt"] = 0.0
             STATE["all_time_high"] = 100.0
             STATE["all_time_low"] = 100.0
             STATE["daily_open_equity"] = 100.0
             STATE["equity_history"] = []
             STATE["rebalance_ledger"] = []
-            STATE["stats"] = {"total_rebalances": 0, "compounded_profit_usdt": 0.0, "total_harvests": 0, "total_fees_paid_usdt": 0.0}
+            STATE["stats"] = {"total_rebalances": 0, "compounded_profit_usdt": 0.0, "total_harvests": 0, "total_compounds": 0, "total_fees_paid_usdt": 0.0}
             add_log(f"🔀 Switched Exchange to {new_ex} (Reset to $100.00 Live-Parity Paper Mode).")
             save_state()
     run_index_cycle(force_manual=True)
@@ -1001,6 +1255,7 @@ def api_deploy_index():
             if len(STATE.get("holdings", {})) == 0:
                 STATE["paper_cash_usdt"] = amt
                 STATE["total_deposited_usdt"] = amt
+                STATE["active_principal_usdt"] = amt
                 STATE["daily_open_equity"] = amt
                 STATE["all_time_high"] = amt
                 STATE["all_time_low"] = amt
@@ -1008,8 +1263,10 @@ def api_deploy_index():
             else:
                 STATE["paper_cash_usdt"] = round(STATE.get("paper_cash_usdt", 0.0) + amt, 4)
                 STATE["total_deposited_usdt"] = round(STATE.get("total_deposited_usdt", 0.0) + amt, 4)
+                STATE["active_principal_usdt"] = round(STATE.get("active_principal_usdt", 0.0) + amt, 4)
         else:
             STATE["total_deposited_usdt"] = round(STATE.get("total_deposited_usdt", 0.0) + amt, 4)
+            STATE["active_principal_usdt"] = round(STATE.get("active_principal_usdt", 0.0) + amt, 4)
         STATE["target_coin_count"] = cnt
         save_state()
 
@@ -1025,6 +1282,18 @@ def api_harvest_and_rebuy():
     profit_only = bool(d.get("profit_only", False))
     sell_pct = d.get("sell_pct", 10.0)
     threading.Thread(target=bg_harvest_task, args=(sell_pct, profit_only), daemon=True).start()
+    return jsonify({"ok": True, "started": True})
+
+
+@app.route("/api/compound_basket", methods=["POST"])
+def api_compound_basket():
+    if JOB_STATUS.get("running"):
+        return jsonify({"ok": False, "error": "A background job is already running."}), 400
+    d = request.json or {}
+    profit_only = bool(d.get("profit_only", True))
+    comp_pct = d.get("comp_pct", 10.0)
+    include_cash = bool(d.get("include_cash", True))
+    threading.Thread(target=bg_compound_task, args=(comp_pct, profit_only, include_cash), daemon=True).start()
     return jsonify({"ok": True, "started": True})
 
 
@@ -1071,13 +1340,14 @@ def api_reset_paper():
         STATE["paper_cash_usdt"] = amt
         STATE["harvested_usdt_vault"] = 0.0
         STATE["total_deposited_usdt"] = amt
+        STATE["active_principal_usdt"] = amt
         STATE["compound_pool_usdt"] = 0.0
         STATE["all_time_high"] = amt
         STATE["all_time_low"] = amt
         STATE["daily_open_equity"] = amt
         STATE["equity_history"] = []
         STATE["rebalance_ledger"] = []
-        STATE["stats"] = {"total_rebalances": 0, "compounded_profit_usdt": 0.0, "total_harvests": 0, "total_fees_paid_usdt": 0.0}
+        STATE["stats"] = {"total_rebalances": 0, "compounded_profit_usdt": 0.0, "total_harvests": 0, "total_compounds": 0, "total_fees_paid_usdt": 0.0}
         add_log(f"🧹 Paper Portfolio reset to ${amt:.2f} USDT.")
         save_state()
     return jsonify({"ok": True})
@@ -1133,7 +1403,7 @@ def api_sync_keys():
 
 
 # =============================================================================
-# PEAK TRUST-WALLET STYLE OBSIDIAN-GLASS UI — INDEXVAULT 500 PRO v3.1
+# PEAK TRUST-WALLET STYLE OBSIDIAN-GLASS UI — INDEXVAULT 500 PRO v3.2
 # =============================================================================
 HTML_UI = """
 <!DOCTYPE html>
@@ -1147,7 +1417,7 @@ HTML_UI = """
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700;800&display=swap" rel="stylesheet" />
-  <title>IndexVault 500 PRO v3.1 | Trust-Style Terminal</title>
+  <title>IndexVault 500 PRO v3.2 | Surgical Harvest & Compounding</title>
   <style>
     :root {
       --bg: #04060a;
@@ -1156,6 +1426,7 @@ HTML_UI = """
       --ku: #00d09c;
       --ku-soft: rgba(0, 208, 156, 0.14);
       --gold: #f59e0b;
+      --purple: #a855f7;
       --green: #00f5a0;
       --cyan: #38bdf8;
       --red: #ff3b6b;
@@ -1168,7 +1439,7 @@ HTML_UI = """
       background-color: var(--bg);
       background-image:
         radial-gradient(ellipse 75% 45% at 15% -10%, rgba(0, 208, 156, 0.16), transparent 65%),
-        radial-gradient(ellipse 65% 40% at 88% 0%, rgba(245, 158, 11, 0.12), transparent 60%),
+        radial-gradient(ellipse 65% 40% at 88% 0%, rgba(168, 85, 247, 0.12), transparent 60%),
         linear-gradient(rgba(255,255,255,0.015) 1px, transparent 1px),
         linear-gradient(90deg, rgba(255,255,255,0.015) 1px, transparent 1px);
       background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
@@ -1187,7 +1458,7 @@ HTML_UI = """
       background: linear-gradient(135deg, rgba(10, 26, 24, 0.92), rgba(10, 13, 22, 0.96));
       backdrop-filter: blur(22px);
       border: 1px solid rgba(0, 208, 156, 0.38);
-      border-radius: 20px; padding: 18px 22px; margin-bottom: 16px;
+      border-radius: 20px; padding: 18px 22px; margin-bottom: 14px;
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
     }
     .topbar-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
@@ -1206,16 +1477,20 @@ HTML_UI = """
     .exch-btn.active-ku { background: linear-gradient(135deg, var(--ku), #00a87e); color: #021c16; }
     .exch-btn.active-gate { background: linear-gradient(135deg, var(--gold), #fbbf24); color: #1a1000; }
 
-    .job-banner { display: none; background: linear-gradient(135deg, rgba(0, 208, 156, 0.14), rgba(245, 158, 11, 0.10)); border: 1px solid rgba(0, 208, 156, 0.45); border-radius: 14px; padding: 14px 18px; margin-bottom: 16px; }
-    .job-banner.active { display: block; }
+    .job-banner, .notice-banner { display: none; border-radius: 14px; padding: 12px 16px; margin-bottom: 14px; font-size: 0.79rem; font-weight: 700; }
+    .job-banner.active { display: block; background: linear-gradient(135deg, rgba(0, 208, 156, 0.14), rgba(168, 85, 247, 0.12)); border: 1px solid rgba(0, 208, 156, 0.45); }
     .job-track { height: 8px; background: rgba(255,255,255,0.08); border-radius: 99px; overflow: hidden; margin-top: 8px; }
-    .job-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--ku), var(--gold)); transition: width 0.3s ease; }
+    .job-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--ku), var(--purple)); transition: width 0.3s ease; }
+
+    .notice-banner.err { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: rgba(255, 59, 107, 0.14); border: 1px solid rgba(255, 59, 107, 0.45); color: #fecdd3; }
+    .notice-banner.ok { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: rgba(0, 245, 160, 0.12); border: 1px solid rgba(0, 245, 160, 0.40); color: #d1fae5; }
 
     .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .btn { cursor: pointer; border: none; border-radius: 11px; padding: 9px 14px; font-weight: 800; font-size: 0.74rem; transition: all 0.15s ease; display: inline-flex; align-items: center; gap: 6px; }
     .btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
     .btn-ku { background: linear-gradient(135deg, var(--ku), var(--cyan)); color: #021c16; }
+    .btn-purple { background: linear-gradient(135deg, var(--purple), #6366f1); color: #ffffff; box-shadow: 0 4px 16px rgba(168, 85, 247, 0.30); }
     .btn-gold { background: linear-gradient(135deg, var(--gold), #fbbf24); color: #1a1000; }
     .btn-ghost { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); color: var(--text); }
     .btn-ghost:hover { border-color: var(--ku); background: var(--ku-soft); }
@@ -1231,10 +1506,10 @@ HTML_UI = """
     .kpi-val { font-family: var(--mono); font-size: 1.6rem; font-weight: 800; margin: 8px 0 4px; letter-spacing: -0.5px; }
     .kpi-sub { font-size: 0.74rem; color: var(--muted); line-height: 1.5; }
 
-    .split { display: grid; grid-template-columns: 1.32fr 1fr; gap: 16px; margin-bottom: 18px; }
+    .split { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; margin-bottom: 18px; }
     @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
 
-    .sec-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.8px; color: #cbd5e1; }
+    .sec-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.8px; color: #cbd5e1; }
 
     /* TRUST WALLET STYLE INTERACTIVE CHART */
     .tw-header { display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
@@ -1243,19 +1518,20 @@ HTML_UI = """
     .tw-ath-bar { display: flex; gap: 12px; font-family: var(--mono); font-size: 0.72rem; color: var(--muted); background: rgba(255,255,255,0.03); border: 1px solid var(--border); padding: 6px 12px; border-radius: 10px; }
     .chart-wrap {
       background: #07090f; border: 1px solid rgba(255,255,255,0.07); border-radius: 14px;
-      padding: 12px 6px 6px 6px; height: 260px; position: relative; touch-action: none; user-select: none; cursor: crosshair;
+      padding: 12px 6px 6px 6px; height: 270px; position: relative; touch-action: none; user-select: none; cursor: crosshair;
     }
     canvas#twCanvas { width: 100%; height: 100%; display: block; }
     .tf-bar { display: flex; justify-content: space-between; gap: 6px; margin-top: 10px; background: rgba(255,255,255,0.03); padding: 4px; border-radius: 11px; }
     .tf-btn { flex: 1; border: none; background: transparent; color: var(--muted); font-family: var(--mono); font-size: 0.74rem; font-weight: 800; padding: 7px 0; border-radius: 8px; cursor: pointer; }
     .tf-btn.active { background: rgba(255,255,255,0.12); color: #fff; }
 
-    .harvest-box { background: linear-gradient(135deg, rgba(0, 208, 156, 0.08), rgba(56, 189, 248, 0.05)); border: 1px solid rgba(0, 208, 156, 0.30); border-radius: 14px; padding: 14px; margin-bottom: 14px; }
+    .harvest-box { background: linear-gradient(135deg, rgba(0, 208, 156, 0.08), rgba(56, 189, 248, 0.04)); border: 1px solid rgba(0, 208, 156, 0.30); border-radius: 14px; padding: 13px; margin-bottom: 12px; }
+    .compound-box { background: linear-gradient(135deg, rgba(168, 85, 247, 0.10), rgba(99, 102, 241, 0.05)); border: 1px solid rgba(168, 85, 247, 0.36); border-radius: 14px; padding: 13px; margin-bottom: 14px; }
     .cap-banner { background: rgba(245, 158, 11, 0.09); border: 1px solid rgba(245, 158, 11, 0.32); border-radius: 10px; padding: 9px 12px; font-family: var(--mono); font-size: 0.72rem; color: #fde68a; margin-bottom: 10px; line-height: 1.5; }
-    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-    .chip { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); color: #cbd5e1; font-size: 0.7rem; font-weight: 800; padding: 5px 11px; border-radius: 99px; cursor: pointer; }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 9px; }
+    .chip { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); color: #cbd5e1; font-size: 0.69rem; font-weight: 800; padding: 5px 10px; border-radius: 99px; cursor: pointer; }
     .chip:hover { border-color: var(--ku); color: #fff; background: var(--ku-soft); }
-    .preview-strip { font-family: var(--mono); font-size: 0.72rem; color: var(--muted); background: rgba(4, 6, 12, 0.65); border-radius: 9px; padding: 8px 10px; margin-bottom: 10px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+    .preview-strip { font-family: var(--mono); font-size: 0.71rem; color: var(--muted); background: rgba(4, 6, 12, 0.65); border-radius: 9px; padding: 7px 10px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
 
     .movers-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
     @media (max-width: 600px) { .movers-grid { grid-template-columns: 1fr; } }
@@ -1267,7 +1543,10 @@ HTML_UI = """
     .form-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 10px; }
     @media (max-width: 560px) { .form-grid-3 { grid-template-columns: 1fr; } }
     label { display: block; font-size: 0.67rem; color: var(--muted); font-weight: 700; margin-bottom: 5px; }
-    input { width: 100%; background: rgba(5, 7, 13, 0.85); border: 1px solid rgba(255,255,255,0.1); color: var(--text); padding: 9px 11px; border-radius: 9px; font-family: var(--mono); font-size: 0.81rem; }
+    input[type="number"], input[type="text"], input[type="password"] {
+      width: 100%; background: rgba(5, 7, 13, 0.85); border: 1px solid rgba(255,255,255,0.1);
+      color: var(--text); padding: 9px 11px; border-radius: 9px; font-family: var(--mono); font-size: 0.81rem;
+    }
     input:focus { outline: none; border-color: var(--ku); }
 
     table { width: 100%; border-collapse: collapse; font-size: 0.76rem; }
@@ -1281,6 +1560,7 @@ HTML_UI = """
     .c-gold { color: var(--gold); }
     .c-cyan { color: var(--cyan); }
     .c-ku { color: var(--ku); }
+    .c-purple { color: #c084fc; }
   </style>
 </head>
 <body>
@@ -1290,8 +1570,8 @@ HTML_UI = """
   <div class="topbar">
     <div class="topbar-row">
       <div>
-        <div class="brand">🏛️ INDEXVAULT 500 <span class="tag">v3.1 • TRUST CHART</span></div>
-        <div class="subtitle"><span class="pulse-dot"></span><span id="statusLine">KuCoin Live-Parity Engine • Spread Guard & Smart Loser Filter</span></div>
+        <div class="brand">🏛️ INDEXVAULT 500 <span class="tag">v3.2 • SURGICAL PRO</span></div>
+        <div class="subtitle"><span class="pulse-dot"></span><span id="statusLine">KuCoin Live-Parity Engine • Surgical Harvest & Compounding</span></div>
       </div>
       <div class="actions">
         <div class="exch-switch">
@@ -1310,9 +1590,15 @@ HTML_UI = """
   <div class="job-banner" id="jobBanner">
     <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.8rem;font-weight:800;">
       <span class="c-ku" id="jobTitle">⏳ Running Background Task...</span>
-      <span style="font-family:var(--mono);" id="jobPct">0 / 500 (0%)</span>
+      <span style="font-family:var(--mono);" id="jobPct">0 / 100 (0%)</span>
     </div>
     <div class="job-track"><div class="job-fill" id="jobFill"></div></div>
+  </div>
+
+  <!-- LIVE NOTICE / ERROR BANNER -->
+  <div class="notice-banner" id="noticeBanner">
+    <span id="noticeText"></span>
+    <button class="btn btn-ghost" style="padding:3px 9px;font-size:0.68rem;" onclick="dismissNotice()">✕</button>
   </div>
 
   <!-- 4 KPI CARDS -->
@@ -1344,7 +1630,7 @@ HTML_UI = """
     </div>
   </div>
 
-  <!-- TRUST WALLET CHART & HARVEST / DEPLOY DECK -->
+  <!-- TRUST WALLET CHART & SURGICAL HARVEST / COMPOUNDING DECK -->
   <div class="split">
     <div class="card">
       <div class="tw-header">
@@ -1384,28 +1670,50 @@ HTML_UI = """
     </div>
 
     <div class="card">
-      <!-- HARVEST % TO USDT & SMART REBUY -->
+      <!-- 1. SURGICAL HARVEST TO USDT VAULT -->
       <div class="harvest-box">
-        <div class="sec-head" style="margin-bottom:8px;color:var(--ku);"><span>💰 Harvest % to USDT & Smart Rebuy</span></div>
-        <div style="font-size:0.71rem;color:var(--muted);margin-bottom:8px;">Automatically skips & blacklists heavy losers (≤ -10%) when rebuying.</div>
+        <div class="sec-head" style="margin-bottom:6px;color:var(--ku);"><span>💰 Surgical Harvest (Lock Profit to USDT Vault)</span></div>
+        <div style="font-size:0.70rem;color:var(--muted);margin-bottom:8px;">Trims only Top Winners for USDT & replaces heavy losers (≤ -10%) 1-for-1.</div>
         <div class="chip-row">
           <span class="chip" onclick="setHarvestPct(5)">5%</span>
           <span class="chip" onclick="setHarvestPct(10)">10%</span>
           <span class="chip" onclick="setHarvestPct(25)">25%</span>
-          <span class="chip" onclick="setHarvestPct(50)">50%</span>
           <span class="chip" style="border-color:var(--gold);color:var(--gold);" onclick="harvestProfitOnly()">✨ Profit Only</span>
         </div>
         <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
-          <input type="number" id="harvPctInput" value="10" min="1" max="95" step="1" oninput="updateHarvestPreview()" placeholder="Sell %" />
-          <button class="btn btn-ku" onclick="runHarvest()" id="harvBtn">🔒 Sell % & Rebuy</button>
+          <input type="number" id="harvPctInput" value="10" min="1" max="90" step="1" oninput="updatePreviews()" placeholder="Sell %" />
+          <button class="btn btn-ku" onclick="runHarvest()" id="harvBtn">🔒 Trim & Lock USDT</button>
         </div>
         <div class="preview-strip">
-          <span>Lock to USDT: <strong class="c-green" id="prevLock">$0.00</strong></span>
-          <span>Rebuy Fresh: <strong class="c-gold" id="prevRebuy">$0.00</strong></span>
+          <span>Lock to Vault: <strong class="c-green" id="prevLock">$0.00</strong></span>
+          <span>New Profit Avail: <strong class="c-gold" id="prevAvailProf">$0.00</strong></span>
         </div>
       </div>
 
-      <!-- LAUNCH / ADD CASH -->
+      <!-- 2. NEW: SURGICAL COMPOUNDING (BUY MORE COINS + CROP BAD ONES) -->
+      <div class="compound-box">
+        <div class="sec-head" style="margin-bottom:6px;color:#c084fc;"><span>🚀 Surgical Compounding (Buy More Coins)</span></div>
+        <div style="font-size:0.70rem;color:var(--muted);margin-bottom:8px;">Skims profit from Winners, crops bad coins (≤ -10%), and buys <strong>brand-new coins</strong> to expand your basket.</div>
+        <div class="chip-row">
+          <span class="chip" style="border-color:#c084fc;color:#e9d5ff;" onclick="compoundProfitOnly()">✨ Compound All Profit</span>
+          <span class="chip" onclick="setCompPct(5)">5%</span>
+          <span class="chip" onclick="setCompPct(10)">10%</span>
+          <span class="chip" onclick="setCompPct(25)">25%</span>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
+          <input type="number" id="compPctInput" value="10" min="1" max="90" step="1" oninput="updatePreviews()" placeholder="Compound %" />
+          <button class="btn btn-purple" onclick="runCompound()" id="compBtn">♻️ Compound & Buy More</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.70rem;color:var(--muted);">
+          <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;">
+            <input type="checkbox" id="compIncCash" checked style="width:auto;" onchange="updatePreviews()" />
+            <span>Also deploy leftover Cash (<strong class="c-gold" id="compCashLbl">$0.00</strong>)</span>
+          </label>
+          <span style="font-family:var(--mono);">Compounds: <strong class="c-purple" id="compCnt">0</strong></span>
+        </div>
+      </div>
+
+      <!-- 3. LAUNCH / ADD CASH -->
       <div class="sec-head"><span>🚀 Deploy Basket (Real Exchange Limits + 3% Spread Guard)</span></div>
       <div class="form-grid-2">
         <div><label>Deposit Amount (USDT)</label><input type="number" id="depInput" value="100" step="10" oninput="scheduleCapPreview()" /></div>
@@ -1414,10 +1722,10 @@ HTML_UI = """
       <div class="cap-banner" id="capBanner">Checking real exchange capacity & exact fees...</div>
       <button class="btn btn-gold" style="width:100%;justify-content:center;padding:11px;margin-bottom:14px;" onclick="deployIndex()" id="deployBtn">🏛️ Buy Realistic Index Basket Now</button>
 
-      <!-- RULES & EXCHANGE API KEYS -->
-      <div class="sec-head"><span>⚙️ Rebalance Trigger & <span id="apiExLbl">KuCoin</span> API Keys</span></div>
-      <div style="display:grid;grid-template-columns:1fr auto auto;gap:8px;margin-bottom:12px;">
-        <input type="number" id="cfgTrig" value="25" step="5" title="Rebalance Trim Trigger %" />
+      <!-- 4. RULES & EXCHANGE API KEYS -->
+      <div class="sec-head"><span>⚙️ Auto-Trim % & <span id="apiExLbl">KuCoin</span> API Keys</span></div>
+      <div style="display:grid;grid-template-columns:1fr auto auto;gap:8px;margin-bottom:10px;">
+        <input type="number" id="cfgTrig" value="25" step="5" title="Auto-Rebalance Trigger %" />
         <button class="btn btn-ghost" onclick="saveConfig()">💾 Save %</button>
         <button class="btn btn-ghost" onclick="resetPaper()">🧹 Reset</button>
       </div>
@@ -1454,7 +1762,7 @@ HTML_UI = """
   <!-- LEDGER & TELEMETRY -->
   <div class="split">
     <div class="card">
-      <div class="sec-head"><span>♻️ Harvest & Auto-Rebalance Ledger</span></div>
+      <div class="sec-head"><span>♻️ Harvest, Compound & Auto-Trim Ledger</span></div>
       <div style="max-height:185px;overflow-y:auto;">
         <table>
           <thead><tr><th>Time</th><th>Event</th><th>Amount</th><th>Result</th></tr></thead>
@@ -1463,7 +1771,7 @@ HTML_UI = """
       </div>
     </div>
     <div class="card">
-      <div class="sec-head"><span>🖥️ IndexVault v3.1 Telemetry</span></div>
+      <div class="sec-head"><span>🖥️ IndexVault v3.2 Telemetry</span></div>
       <div class="logs" id="logBox"></div>
     </div>
   </div>
@@ -1490,13 +1798,27 @@ HTML_UI = """
     return '$' + v.toFixed(2);
   }
 
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+    ctx.fill();
+  }
+
   // =========================================================================
   // TRUST WALLET-STYLE INTERACTIVE CANVAS CHART
   // =========================================================================
   let fullHist = [];
   let activeTF = 'ALL';
   let hoverIdx = -1;
-  let lastLiveNetWorth = 100.0;
   let lastDeposited = 100.0;
 
   function setTF(tf, btn) {
@@ -1559,7 +1881,6 @@ HTML_UI = """
     const toX = (i) => padL + (pts.length === 1 ? plotW : (i / (pts.length - 1)) * plotW);
     const toY = (v) => padT + plotH - ((v - yMin) / ySpan) * plotH;
 
-    // Horizontal grid & right Y-axis labels
     ctx.strokeStyle = 'rgba(255,255,255,0.06)';
     ctx.lineWidth = 1;
     ctx.fillStyle = '#64748b';
@@ -1568,17 +1889,12 @@ HTML_UI = """
     for (let g = 0; g <= 3; g++) {
       const gy = padT + (g / 3) * plotH;
       const gv = yMax - (g / 3) * ySpan;
-      ctx.beginPath();
-      ctx.moveTo(padL, gy);
-      ctx.lineTo(padL + plotW, gy);
-      ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + plotW, gy); ctx.stroke();
       ctx.fillText('$' + gv.toFixed(2), padL + plotW + 6, gy + 3);
     }
 
-    // Bottom X-axis time labels
     ctx.textAlign = 'center';
-    const xTicks = [0, Math.floor((pts.length - 1) / 2), pts.length - 1];
-    xTicks.forEach(idx => {
+    [0, Math.floor((pts.length - 1) / 2), pts.length - 1].forEach(idx => {
       if (pts[idx]) {
         const tx = toX(idx);
         const lbl = pts[idx].time ? pts[idx].time.slice(0, 5) : '';
@@ -1586,7 +1902,6 @@ HTML_UI = """
       }
     });
 
-    // Gradient Area Fill
     const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
     grad.addColorStop(0, isUp ? 'rgba(0, 245, 160, 0.22)' : 'rgba(255, 59, 107, 0.22)');
     grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
@@ -1601,7 +1916,6 @@ HTML_UI = """
     ctx.fillStyle = grad;
     ctx.fill();
 
-    // Main Line
     ctx.beginPath();
     pts.forEach((p, i) => {
       const x = toX(i), y = toY(Number(p.equity));
@@ -1612,7 +1926,6 @@ HTML_UI = """
     ctx.lineJoin = 'round';
     ctx.stroke();
 
-    // Crosshair & Floating Pills (Trust Wallet style)
     const activeIdx = (hoverIdx >= 0 && hoverIdx < pts.length) ? hoverIdx : (pts.length - 1);
     const pt = pts[activeIdx];
     const cx = toX(activeIdx);
@@ -1623,31 +1936,26 @@ HTML_UI = """
       ctx.setLineDash([4, 4]);
       ctx.strokeStyle = 'rgba(255,255,255,0.45)';
       ctx.lineWidth = 1;
-      // Vertical line
       ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
-      // Horizontal line
       ctx.beginPath(); ctx.moveTo(padL, cy); ctx.lineTo(padL + plotW, cy); ctx.stroke();
       ctx.restore();
 
-      // Right Y-axis white pill
       ctx.fillStyle = '#f8fafc';
-      ctx.beginPath(); ctx.roundRect(padL + plotW + 2, cy - 9, 56, 18, 4); ctx.fill();
+      drawRoundedRect(ctx, padL + plotW + 2, cy - 9, 56, 18, 4);
       ctx.fillStyle = '#04060a';
       ctx.font = 'bold 10px JetBrains Mono, monospace';
       ctx.textAlign = 'center';
       ctx.fillText('$' + Number(pt.equity).toFixed(2), padL + plotW + 30, cy + 3);
 
-      // Bottom X-axis white pill
       const tsLbl = `${pt.date ? pt.date.slice(0, 6) + ' ' : ''}${pt.time || ''}`;
       const pillW = 92;
       const pxPos = Math.max(padL, Math.min(padL + plotW - pillW, cx - pillW / 2));
       ctx.fillStyle = '#f8fafc';
-      ctx.beginPath(); ctx.roundRect(pxPos, padT + plotH + 4, pillW, 18, 4); ctx.fill();
+      drawRoundedRect(ctx, pxPos, padT + plotH + 4, pillW, 18, 4);
       ctx.fillStyle = '#04060a';
       ctx.fillText(tsLbl, pxPos + pillW / 2, padT + plotH + 16);
     }
 
-    // Active Point Glow Dot
     ctx.beginPath();
     ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
     ctx.fillStyle = '#ffffff';
@@ -1656,7 +1964,6 @@ HTML_UI = """
     ctx.lineWidth = 2.5;
     ctx.stroke();
 
-    // Update Top Dynamic Readout
     const dispVal = Number(pt.equity);
     const diff = dispVal - lastDeposited;
     const diffPct = (diff / Math.max(0.01, lastDeposited)) * 100;
@@ -1675,8 +1982,7 @@ HTML_UI = """
     const padL = 8, padR = 62;
     const plotW = Math.max(10, rect.width - 12 - padL - padR);
     const relX = clientX - rect.left - 6 - padL;
-    const ratio = Math.max(0, Math.min(1, relX / plotW));
-    hoverIdx = Math.round(ratio * (pts.length - 1));
+    hoverIdx = Math.round(Math.max(0, Math.min(1, relX / plotW)) * (pts.length - 1));
     drawTWChart();
   }
 
@@ -1695,6 +2001,7 @@ HTML_UI = """
   // =========================================================================
   let currentExch = 'KUCOIN';
   let currentBasketVal = 0;
+  let currentAvailProfit = 0;
   let capTimer = null;
 
   function scheduleCapPreview() { clearTimeout(capTimer); capTimer = setTimeout(fetchCapPreview, 350); }
@@ -1713,6 +2020,11 @@ HTML_UI = """
           `📊 <strong>${d.exchange} Live-Parity Check:</strong> $${amt.toFixed(2)} buys <strong>${d.buyable_coins} real coins</strong> (~$${d.avg_per_coin.toFixed(2)}/coin) • Est. Fee: <strong>$${d.est_fees_usdt.toFixed(4)}</strong>`;
       }
     } catch (e) {}
+  }
+
+  async function dismissNotice() {
+    await fetch('/api/clear_job_notice', { method: 'POST' });
+    document.getElementById('noticeBanner').className = 'notice-banner';
   }
 
   async function deployLeftoverCash() {
@@ -1737,12 +2049,13 @@ HTML_UI = """
     fetchCapPreview();
   }
 
-  function setHarvestPct(p) { document.getElementById('harvPctInput').value = p; updateHarvestPreview(); }
-  function updateHarvestPreview() {
-    const pct = Math.max(0, Math.min(95, Number(document.getElementById('harvPctInput').value || 0)));
-    const lockAmt = currentBasketVal * (pct / 100);
-    document.getElementById('prevLock').innerText = '$' + lockAmt.toFixed(2);
-    document.getElementById('prevRebuy').innerText = '$' + Math.max(0, currentBasketVal - lockAmt).toFixed(2);
+  function setHarvestPct(p) { document.getElementById('harvPctInput').value = p; updatePreviews(); }
+  function setCompPct(p) { document.getElementById('compPctInput').value = p; updatePreviews(); }
+
+  function updatePreviews() {
+    const hp = Math.max(0, Math.min(90, Number(document.getElementById('harvPctInput').value || 0)));
+    document.getElementById('prevLock').innerText = '$' + (currentBasketVal * (hp / 100)).toFixed(2);
+    document.getElementById('prevAvailProf').innerText = '$' + Math.max(0, currentAvailProfit).toFixed(2);
   }
 
   async function runHarvest() {
@@ -1757,6 +2070,29 @@ HTML_UI = """
     const r = await fetch('/api/harvest_and_rebuy', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ profit_only: true }) });
     const d = await r.json();
     if (!d.ok) alert(d.error || 'Could not start harvest');
+    await refresh();
+  }
+
+  async function runCompound() {
+    const pct = Number(document.getElementById('compPctInput').value || 10);
+    const incCash = document.getElementById('compIncCash').checked;
+    const r = await fetch('/api/compound_basket', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ comp_pct: pct, profit_only: false, include_cash: incCash })
+    });
+    const d = await r.json();
+    if (!d.ok) alert(d.error || 'Could not start compounding');
+    await refresh();
+  }
+
+  async function compoundProfitOnly() {
+    const incCash = document.getElementById('compIncCash').checked;
+    const r = await fetch('/api/compound_basket', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ profit_only: true, include_cash: incCash })
+    });
+    const d = await r.json();
+    if (!d.ok) alert(d.error || 'Could not start compounding');
     await refresh();
   }
 
@@ -1880,6 +2216,7 @@ HTML_UI = """
 
       const job = s.job || {};
       const banner = document.getElementById('jobBanner');
+      const notice = document.getElementById('noticeBanner');
       if (job.running) {
         banner.classList.add('active');
         const tot = Math.max(1, Number(job.total || 1));
@@ -1890,10 +2227,21 @@ HTML_UI = """
         document.getElementById('jobFill').style.width = pct + '%';
         document.getElementById('deployBtn').disabled = true;
         document.getElementById('harvBtn').disabled = true;
+        document.getElementById('compBtn').disabled = true;
       } else {
         banner.classList.remove('active');
         document.getElementById('deployBtn').disabled = false;
         document.getElementById('harvBtn').disabled = false;
+        document.getElementById('compBtn').disabled = false;
+        if (job.error) {
+          notice.className = 'notice-banner err';
+          document.getElementById('noticeText').innerText = '⚠️ ' + job.error;
+        } else if (job.last_msg) {
+          notice.className = 'notice-banner ok';
+          document.getElementById('noticeText').innerText = job.last_msg;
+        } else {
+          notice.className = 'notice-banner';
+        }
       }
 
       document.getElementById('statusLine').innerText = s.api_status_msg;
@@ -1905,16 +2253,18 @@ HTML_UI = """
 
       latestHoldings = Object.values(s.holdings || {}).sort((a, b) => (a.rank || 999) - (b.rank || 999));
       const holdVal = latestHoldings.reduce((acc, h) => acc + Number(h.value_usdt || 0), 0);
-      currentBasketVal = holdVal;
-      updateHarvestPreview();
-
       const cashVal = isLive ? Number(s.live_spot_usdt || 0) : Number(s.paper_cash_usdt || 0);
       const poolVal = Number(s.compound_pool_usdt || 0);
       const vaultVal = Number(s.harvested_usdt_vault || 0);
-      const netWorth = holdVal + cashVal + poolVal + vaultVal;
+      const activeEquity = holdVal + cashVal + poolVal;
+      const netWorth = activeEquity + vaultVal;
       const dep = Math.max(0.01, Number(s.total_deposited_usdt || 100));
-      lastLiveNetWorth = netWorth;
+      const activePrin = Number(s.active_principal_usdt || dep);
+
+      currentBasketVal = holdVal;
+      currentAvailProfit = activeEquity - activePrin;
       lastDeposited = dep;
+      updatePreviews();
 
       const allPnl = netWorth - dep;
       const allPct = (allPnl / dep) * 100;
@@ -1925,6 +2275,7 @@ HTML_UI = """
       document.getElementById('netWorthVal').innerText = '$' + netWorth.toFixed(2);
       document.getElementById('basketVal').innerText = '$' + holdVal.toFixed(2);
       document.getElementById('cashVal').innerText = '$' + cashVal.toFixed(2);
+      document.getElementById('compCashLbl').innerText = '$' + cashVal.toFixed(2);
       document.getElementById('coinCnt').innerText = latestHoldings.length;
       document.getElementById('deployCashBtn').style.display = cashVal >= 0.50 ? 'inline-flex' : 'none';
 
@@ -1941,6 +2292,7 @@ HTML_UI = """
       document.getElementById('vaultVal').innerText = '$' + vaultVal.toFixed(2);
       document.getElementById('feesVal').innerText = '$' + Number(s.stats.total_fees_paid_usdt || 0).toFixed(4);
       document.getElementById('blCnt').innerText = (s.blacklisted_pairs || []).length;
+      document.getElementById('compCnt').innerText = s.stats.total_compounds || 0;
 
       document.getElementById('athVal').innerText = '$' + Number(s.all_time_high || netWorth).toFixed(2);
       document.getElementById('atlVal').innerText = '$' + Number(s.all_time_low || netWorth).toFixed(2);
@@ -1962,7 +2314,7 @@ HTML_UI = """
       const rb = document.getElementById('rebBody');
       rb.innerHTML = (s.rebalance_ledger && s.rebalance_ledger.length > 0)
         ? s.rebalance_ledger.map(r => `<tr><td>${r.time}</td><td><strong>${r.winner}</strong></td><td class="c-gold">${r.trimmed}</td><td class="c-green">${r.action}</td></tr>`).join('')
-        : `<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px;">No harvests or rebalances yet.</td></tr>`;
+        : `<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px;">No harvests, compounds, or trims yet.</td></tr>`;
 
       document.getElementById('logBox').innerHTML = (s.logs || []).join('<br/>');
     } catch (e) {}
